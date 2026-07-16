@@ -56,6 +56,14 @@ argument.
 - **You can watch a fault develop.** The simulator injects a `bearing_wear` fault
   that ramps in and drives vibration *and* temperature up together — which is what
   lights up the CEP correlation.
+- **A learned model that catches what the rules miss.** A multivariate anomaly
+  model (`pipeline/ml.py`) is **trained in the nightly Spark job** and **scored
+  live in the Flink job** — the batch-trains / stream-scores loop. It learns the
+  normal *correlation* between sensors (they rise and fall together with load) and
+  flags a sensor that drifts *out of step* — even when every individual reading is
+  still inside its operating envelope and the adaptive baseline has absorbed it.
+  `scripts/demo_learned.py` shows a `load_decoupling` fault the univariate
+  detectors miss entirely and the model catches as CRITICAL.
 
 ## Quick start
 
@@ -78,6 +86,24 @@ correlated `bearing_wear` alert once the injected fault matures:
            -> Schedule bearing inspection within 24h; check lubrication.
 ```
 
+Then see the **learned multivariate model** catch a fault the rule-based detectors
+cannot — it trains, serializes, reloads, and scores, all in one process:
+
+```bash
+make demo-learned      # or: python -m scripts.demo_learned
+```
+
+```
+Univariate detectors (z-score / EWMA / envelope): 0 alerts
+Multivariate learned model:                       1 alerts
+
+[CRITICAL] asset-000 (vibration, temperature)
+     Multivariate anomaly (mahalanobis score 125.44 ≥ 21.37); sensors out of
+     their normal joint pattern: vibration, temperature.
+
+The learned model caught a fault the per-sensor detectors could not.
+```
+
 ### 2. Run the full stack
 
 ```bash
@@ -94,25 +120,31 @@ Batch jobs:
 
 ```bash
 make spark-retrain   # recompute robust per-asset baselines from HDFS history
+make spark-train     # train the multivariate anomaly model -> model JSON in HDFS
 make spark-audit     # weekly calibration-drift / stuck-sensor audit
 ```
+
+The Flink job loads the trained model on startup (falling back to the statistical
+detectors alone if none exists yet), so the learned layer is strictly additive.
 
 ## Repository layout
 
 ```
 pipeline/               # Framework-agnostic core (pure stdlib, fully unit-tested)
   schemas.py            #   wire contracts: SensorReading, Anomaly, MaintenanceAlert
-  sensors.py            #   physically-plausible simulator with fault injection
+  sensors.py            #   simulator w/ fault injection + shared load correlation
   detection.py          #   z-score, EWMA, fixed-envelope, and CEP correlation
+  features.py           #   windowed multivariate feature extraction (batch + stream)
+  ml.py                 #   learned models: Mahalanobis + Isolation Forest, from scratch
   alerting.py           #   anomaly -> alert policy (persistence, correlation, dedup)
   config.py             #   env-driven runtime config (single source of truth)
 data_generator/         # Kafka producer that drives the simulator in wall-clock time
 flink_jobs/             # PyFlink streaming job (+ in-process reference runner)
-spark_jobs/             # PySpark batch jobs: retrain, backfill, data-quality audit
+spark_jobs/             # PySpark batch: retrain, train_model, backfill, data-quality
 config/kafka/           # topic declarations w/ retention + compaction policy
 infra/hadoop/           # HDFS/YARN configuration for the compose stack
-scripts/                # topic creation, HDFS init, local demo
-tests/                  # 39 tests, ~95% coverage, no infra required
+scripts/                # topic creation, HDFS init, local demos (rules + learned)
+tests/                  # 56 tests, ~95% coverage, no infra required
 docs/                   # architecture, design decisions, runbook
 ```
 

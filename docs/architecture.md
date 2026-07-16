@@ -95,11 +95,49 @@ correlate with temperature flagged seconds later.
    `cooldown_ms` are collapsed.
 4. **Decay** → streams that recover have their persistence counter reset.
 
+## Learned multivariate model (train in Spark, score in Flink)
+
+The univariate detectors above judge one sensor at a time. The learned layer adds a
+*multivariate* view that catches a sensor drifting out of its normal relationship
+with the others — even when each individual reading is in-range.
+
+```
+ HDFS raw ──► Spark train_model.py ──► anomaly_model.json (HDFS /data/models)
+                                              │  loaded on startup
+                                              ▼
+ sensor stream ──► Flink: FeatureWindower ──► LearnedDetector.evaluate ──► alerts
+```
+
+- **Features** (`pipeline/features.py`): each tumbling window becomes one feature
+  vector per asset — the mean and std of every sensor (6 dims). The *same* windowing
+  runs in batch (`window_features`, for training) and streaming (`FeatureWindower`,
+  for scoring), so trained and scored vectors are identical by construction.
+- **Model** (`pipeline/ml.py`): a **Mahalanobis** model (default) learns the mean
+  and covariance of the healthy joint distribution; a point off the correlation
+  ridge scores a large distance. An **Isolation Forest** is available for global
+  outliers. Both are pure-Python and serialise to JSON.
+- **Training** (`spark_jobs/train_model.py`): a full scan over HDFS history →
+  feature vectors → fit → write `anomaly_model.json` back to HDFS.
+- **Scoring** (`flink_jobs/anomaly_job.py`): the job loads the model on startup
+  (degrading gracefully to the statistical detectors if none exists), scores each
+  closed window, and routes multivariate alerts through the same de-dup/cool-down
+  policy as every other alert. The threshold is calibrated from the training-score
+  distribution, and the alert names the sensor that broke the pattern via the
+  Mahalanobis per-feature contributions.
+
+The `load_decoupling` fault in the simulator exercises exactly this: vibration
+drifts to the top of its normal band while temperature/pressure stay
+load-consistent. Every reading is inside its envelope and the adaptive baseline
+absorbs it — so the univariate detectors stay silent and only the learned model
+fires. See `tests/test_learned_integration.py`.
+
 ## Spark: the batch analyst
 
 - **`nightly_retrain.py`** — robust per-asset baselines (median + MAD, not
   mean/std, so historical fault excursions don't poison the baseline). Written to
   `/data/models`; the streaming job loads them as a cold-start prior.
+- **`train_model.py`** — trains the multivariate anomaly model (above) over HDFS
+  history and writes the model JSON back to HDFS for the streaming job to load.
 - **`backfill.py`** — replays raw history through the *exact same* detection code
   the live job runs, so "what would the new algorithm have caught last month?" is
   answerable and provably consistent with production.
