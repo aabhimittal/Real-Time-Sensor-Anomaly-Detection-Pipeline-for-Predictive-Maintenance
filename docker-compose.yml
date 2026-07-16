@@ -1,0 +1,143 @@
+# Full local stack for the anomaly-detection pipeline.
+#
+#   Kafka + Zookeeper   -> ingestion / nervous system
+#   Flink (JM + TM)     -> real-time detection
+#   Spark               -> nightly batch (retrain / backfill / audit)
+#   Hadoop (NN + DN)    -> HDFS storage + YARN-style compute demonstration
+#
+# This is a *demonstration* topology sized for a laptop, not a production
+# deployment. In production Kafka/Flink/Spark would be multi-broker/multi-TM and
+# storage would very likely be S3/GCS rather than a single-DN HDFS (see
+# docs/design_decisions.md for that argument).
+#
+#   docker compose up -d          # start everything
+#   make topics                   # create Kafka topics
+#   make produce INJECT=bearing_wear
+
+services:
+  # --------------------------------------------------------------------- Kafka
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"    # host access
+      - "29092:29092"  # in-network access
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Sensible default retention; per-topic overrides applied by scripts/create_topics.sh
+      KAFKA_LOG_RETENTION_HOURS: 24
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"  # topics are declared explicitly
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  # ---------------------------------------------------------------------- HDFS
+  namenode:
+    image: apache/hadoop:3.3.6
+    hostname: namenode
+    command: ["hdfs", "namenode"]
+    ports:
+      - "9870:9870"   # NN web UI
+      - "9000:9000"   # NN RPC
+    environment:
+      ENSURE_NAMENODE_DIR: "/tmp/hadoop-root/dfs/name"
+    env_file:
+      - ./infra/hadoop/hadoop.env
+    volumes:
+      - namenode_data:/tmp/hadoop-root/dfs/name
+
+  datanode:
+    image: apache/hadoop:3.3.6
+    command: ["hdfs", "datanode"]
+    depends_on:
+      - namenode
+    env_file:
+      - ./infra/hadoop/hadoop.env
+    volumes:
+      - datanode_data:/tmp/hadoop-root/dfs/data
+
+  # --------------------------------------------------------------------- Flink
+  flink-jobmanager:
+    image: flink:1.18.1-scala_2.12-java11
+    ports:
+      - "8081:8081"   # Flink dashboard
+    command: jobmanager
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: flink-jobmanager
+        state.backend: rocksdb
+        state.checkpoints.dir: hdfs://namenode:9000/flink/checkpoints
+        execution.checkpointing.interval: 10s
+    volumes:
+      - ./flink_jobs:/opt/flink/jobs
+      - ./pipeline:/opt/flink/pipeline
+
+  flink-taskmanager:
+    image: flink:1.18.1-scala_2.12-java11
+    depends_on:
+      - flink-jobmanager
+    command: taskmanager
+    scale: 1
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        state.backend: rocksdb
+    volumes:
+      - ./flink_jobs:/opt/flink/jobs
+      - ./pipeline:/opt/flink/pipeline
+
+  # --------------------------------------------------------------------- Spark
+  spark:
+    image: bitnami/spark:3.5.1
+    environment:
+      - SPARK_MODE=master
+    ports:
+      - "8080:8080"   # Spark master UI
+      - "7077:7077"
+    volumes:
+      - ./spark_jobs:/opt/jobs/spark_jobs
+      - ./pipeline:/opt/jobs/pipeline
+
+  spark-worker:
+    image: bitnami/spark:3.5.1
+    depends_on:
+      - spark
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark:7077
+      - SPARK_WORKER_MEMORY=2G
+      - SPARK_WORKER_CORES=2
+    volumes:
+      - ./spark_jobs:/opt/jobs/spark_jobs
+      - ./pipeline:/opt/jobs/pipeline
+
+volumes:
+  namenode_data:
+  datanode_data:

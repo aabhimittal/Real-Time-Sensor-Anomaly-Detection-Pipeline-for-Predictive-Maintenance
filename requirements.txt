@@ -1,0 +1,10 @@
+# Runtime dependencies for the producer and job launchers.
+# The core pipeline library (pipeline/) is pure standard-library Python and needs
+# none of these - they are only required to talk to the real infrastructure.
+
+kafka-python==2.0.2          # Kafka producer/consumer client for the generator
+# PyFlink and PySpark are heavy and version-locked to the cluster images, so they
+# are installed inside the Flink/Spark Docker images (see infra/), NOT here.
+# Uncomment to run the jobs from a local venv against a remote cluster:
+# apache-flink==1.18.1
+# pyspark==3.5.1

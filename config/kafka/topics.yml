@@ -1,0 +1,54 @@
+# Kafka topic declarations.
+#
+# This file is the single source of truth for topic layout, partitioning and -
+# critically - retention. The README makes the point that "Kafka is not a
+# database": every topic here has an explicit, bounded retention or compaction
+# policy so the cluster does not silently accumulate unbounded storage cost.
+#
+# Partition-count rationale: partition count sets the ceiling on consumer
+# parallelism. The high-rate vibration stream gets more partitions than the slow
+# temperature stream so Flink can scale the hot path independently.
+
+topics:
+  - name: sensor.vibration
+    partitions: 6            # highest rate (~100 Hz) -> most parallelism
+    replication: 1           # 1 for the single-broker demo; >=3 in production
+    config:
+      # Raw high-frequency telemetry is only useful briefly in the stream; the
+      # durable copy lives in HDFS. Keep 6h in Kafka as a replay buffer.
+      retention.ms: 21600000        # 6 hours
+      retention.bytes: 5368709120   # 5 GiB cap - hard ceiling on disk
+      cleanup.policy: delete
+      segment.ms: 3600000           # roll segments hourly so deletes are prompt
+
+  - name: sensor.temperature
+    partitions: 2            # low rate (~10 Hz)
+    replication: 1
+    config:
+      retention.ms: 43200000        # 12 hours (lower volume, keep longer)
+      cleanup.policy: delete
+
+  - name: sensor.pressure
+    partitions: 3
+    replication: 1
+    config:
+      retention.ms: 43200000
+      cleanup.policy: delete
+
+  - name: sensor.anomalies
+    partitions: 3
+    replication: 1
+    config:
+      retention.ms: 259200000       # 3 days - useful for tuning/backtesting
+      cleanup.policy: delete
+
+  - name: maintenance.alerts
+    partitions: 3
+    replication: 1
+    config:
+      # Alerts are keyed by asset+fault; compaction keeps the *latest* state per
+      # key indefinitely (a dashboard can always read "current open alerts") while
+      # still bounding storage. This is the compaction strategy the README asks for.
+      cleanup.policy: compact
+      min.cleanable.dirty.ratio: 0.1
+      segment.ms: 3600000
