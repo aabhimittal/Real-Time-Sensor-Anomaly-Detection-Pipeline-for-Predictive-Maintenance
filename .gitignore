@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# Test / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# Tooling
+.ruff_cache/
+.mypy_cache/
+
+# Data & model artifacts (should live in HDFS/object storage, never in git)
+data/
+*.parquet
+*.avro
+checkpoints/
+savepoints/
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Local env overrides
+.env
