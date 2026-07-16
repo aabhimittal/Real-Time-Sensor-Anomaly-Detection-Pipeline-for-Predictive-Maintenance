@@ -32,6 +32,8 @@ from collections.abc import Iterable
 from pipeline import config as cfg
 from pipeline.alerting import AlertGenerator, AlertPolicy
 from pipeline.detection import EwmaDetector, ThresholdDetector, ZScoreDetector
+from pipeline.features import FeatureWindower
+from pipeline.ml import LearnedDetector
 from pipeline.schemas import Anomaly, MaintenanceAlert, SensorReading
 
 log = logging.getLogger("flink.anomaly_job")
@@ -49,7 +51,11 @@ class AnomalyProcessor:
     guarantees the streaming path and the batch backfill agree.
     """
 
-    def __init__(self, conf: cfg.Config | None = None) -> None:
+    def __init__(
+        self,
+        conf: cfg.Config | None = None,
+        learned: LearnedDetector | None = None,
+    ) -> None:
         self.conf = conf or cfg.load()
         self.zscore = ZScoreDetector(
             window=self.conf.zscore_window, threshold=self.conf.zscore_threshold
@@ -58,6 +64,14 @@ class AnomalyProcessor:
         self.threshold = ThresholdDetector()
         self.alerts = AlertGenerator(
             AlertPolicy(correlation_window_ms=self.conf.window_seconds * 1000)
+        )
+        # Optional multivariate model (trained by the Spark job, loaded here). When
+        # present, readings are also fed to a feature windower and each closed
+        # window is scored for correlation-breaking anomalies the per-sensor
+        # detectors cannot see.
+        self.learned = learned
+        self.windower = (
+            FeatureWindower(window_ms=self.conf.window_seconds * 1000) if learned else None
         )
 
     def on_reading(self, reading: SensorReading) -> tuple[list[Anomaly], list[MaintenanceAlert]]:
@@ -79,7 +93,30 @@ class AnomalyProcessor:
         # correlation window is not double-counted.
         deduped = _dedupe_strongest(found)
         alerts = self.alerts.process(deduped) if deduped else []
+
+        # Multivariate path: accumulate the reading into its feature window; when a
+        # window closes, score it and route any alert through the shared policy.
+        if self.windower is not None:
+            for fv in self.windower.add(reading):
+                alerts.extend(self._score_window(fv))
+
         return deduped, alerts
+
+    def _score_window(self, fv) -> list[MaintenanceAlert]:
+        alert = self.learned.evaluate(fv)
+        if alert is None:
+            return []
+        gated = self.alerts.apply_policy(alert)
+        return [gated] if gated is not None else []
+
+    def flush(self) -> list[MaintenanceAlert]:
+        """Finalize any in-flight feature windows at end-of-stream (batch use)."""
+        if self.windower is None:
+            return []
+        out: list[MaintenanceAlert] = []
+        for fv in self.windower.flush():
+            out.extend(self._score_window(fv))
+        return out
 
 
 def _dedupe_strongest(anomalies: Iterable[Anomaly]) -> list[Anomaly]:
@@ -96,21 +133,60 @@ def _dedupe_strongest(anomalies: Iterable[Anomaly]) -> list[Anomaly]:
 # ---------------------------------------------------------------------------
 # In-process reference runner (no Flink required).
 # ---------------------------------------------------------------------------
-def run_local(readings: Iterable[SensorReading]) -> tuple[list[Anomaly], list[MaintenanceAlert]]:
+def run_local(
+    readings: Iterable[SensorReading],
+    learned: LearnedDetector | None = None,
+) -> tuple[list[Anomaly], list[MaintenanceAlert]]:
     """Run the processing logic over an iterable of readings in one process.
 
     This is what ``make demo-local`` and the tests use. Readings should be
     supplied in (roughly) event-time order, exactly as watermarking would present
-    them to the windowed operator.
+    them to the windowed operator. Pass ``learned`` to also run the multivariate
+    model; the final in-flight feature window is flushed at the end.
     """
-    proc = AnomalyProcessor()
+    proc = AnomalyProcessor(learned=learned)
     all_anoms: list[Anomaly] = []
     all_alerts: list[MaintenanceAlert] = []
     for r in readings:
         anoms, alerts = proc.on_reading(r)
         all_anoms.extend(anoms)
         all_alerts.extend(alerts)
+    all_alerts.extend(proc.flush())
     return all_anoms, all_alerts
+
+
+def _load_learned_model(conf: cfg.Config) -> LearnedDetector | None:  # pragma: no cover - I/O
+    """Load the trained model JSON from HDFS via Flink's filesystem, if it exists.
+
+    Returns None when no model has been trained yet so the streaming job degrades
+    gracefully to the statistical detectors alone.
+    """
+    import json
+
+    from pyflink.datastream.utils import get_gateway  # noqa: F401  (ensures JVM up)
+
+    path = f"{conf.hdfs_namenode}{conf.hdfs_models_path}/anomaly_model.json"
+    try:
+        # In a real deployment this reads via the Hadoop FS API; kept thin here.
+        from pyflink.java_gateway import get_gateway as _gw
+
+        gw = _gw()
+        j_path = gw.jvm.org.apache.flink.core.fs.Path(path)
+        fs = j_path.getFileSystem()
+        if not fs.exists(j_path):
+            log.info("no learned model at %s; running with statistical detectors only", path)
+            return None
+        stream = fs.open(j_path)
+        data = bytearray()
+        b = stream.read()
+        while b != -1:
+            data.append(b)
+            b = stream.read()
+        stream.close()
+        return LearnedDetector.from_dict(json.loads(bytes(data).decode("utf-8")))
+    except Exception as exc:  # never let model-loading crash the job
+        log.warning("could not load learned model (%s); continuing without it", exc)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -162,7 +238,11 @@ def build_flink_job():  # pragma: no cover - requires a Flink runtime
 
     stream = env.from_source(source, watermark, "sensor-source")
 
-    processor = AnomalyProcessor(conf)
+    # Load the multivariate model trained by the nightly Spark job, if present.
+    # Absent (first run, before any training) the job still runs with just the
+    # statistical detectors - the learned layer is strictly additive.
+    learned = _load_learned_model(conf)
+    processor = AnomalyProcessor(conf, learned=learned)
 
     def _process(value: str):
         reading = SensorReading.from_json(value)

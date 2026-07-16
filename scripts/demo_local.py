@@ -25,7 +25,9 @@ def main(argv=None) -> int:
     p.add_argument("--assets", type=int, default=3)
     p.add_argument("--minutes", type=int, default=3)
     p.add_argument(
-        "--fault", default="bearing_wear", choices=["bearing_wear", "seal_leak", "imbalance"]
+        "--fault",
+        default="bearing_wear",
+        choices=["bearing_wear", "seal_leak", "imbalance", "load_decoupling"],
     )
     p.add_argument("--fault-asset", default="asset-000")
     args = p.parse_args(argv)

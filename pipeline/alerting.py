@@ -70,6 +70,19 @@ class AlertGenerator:
     def _remember(self, dedup_key: str, event_time_ms: int) -> None:
         self._last_emit[dedup_key] = event_time_ms
 
+    def apply_policy(self, alert: MaintenanceAlert) -> MaintenanceAlert | None:
+        """Run a pre-built alert through the shared de-dup / cool-down policy.
+
+        Used for alerts that do not originate from per-sensor anomalies - notably
+        the multivariate learned-model alerts - so *every* alert the pipeline emits
+        is subject to the same suppression, no matter which detector produced it.
+        """
+        key = alert.dedup_key or f"{alert.asset_id}:{alert.severity.value}"
+        if self._within_cooldown(key, alert.event_time_ms):
+            return None
+        self._remember(key, alert.event_time_ms)
+        return alert
+
     # -- main entrypoint --------------------------------------------------
     def process(self, anomalies: Iterable[Anomaly]) -> list[MaintenanceAlert]:
         """Evaluate a batch of anomalies and return any alerts that should fire.

@@ -37,14 +37,17 @@ docker compose exec kafka kafka-console-consumer \
 
 ```bash
 make spark-retrain   # robust baselines -> /data/models
+make spark-train     # multivariate anomaly model -> /data/models/anomaly_model.json
 make spark-audit     # data-quality report -> /data/sensors/curated/data_quality
 # backfill a date range:
 docker compose exec spark spark-submit /opt/jobs/spark_jobs/backfill.py \
   --start 2026-06-01 --end 2026-07-01
 ```
 
-Schedule the batch jobs with cron/Airflow in production (nightly retrain, weekly
-audit).
+Schedule the batch jobs with cron/Airflow in production (nightly retrain + model
+train, weekly audit). After `spark-train` writes a new model, restart the Flink job
+(or wait for its next start) to pick it up — it loads the model on startup. If no
+model file exists yet, the streaming job runs with the statistical detectors alone.
 
 ## Tuning
 

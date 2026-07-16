@@ -111,13 +111,63 @@ they miss subtle relative changes but reliably catch absolute limit breaches. Re
 condition-monitoring uses both; so do we. `test_threshold_detector_catches_sustained_fault`
 demonstrates the adaptive blind spot the envelope covers.
 
-## 7. What this project intentionally does *not* do
+## 7. The learned multivariate model: Mahalanobis vs. Isolation Forest
 
-- **No ML model server.** The detectors are statistical/rule-based on purpose —
-  they're explainable, need no labelled failure data (which is scarce in practice),
-  and are what most production PdM starts with. A learned model (Isolation Forest,
-  autoencoder) would slot into `pipeline/detection.py` behind the same interface;
-  the nightly Spark job is the natural place to train it.
+**Decision: add an unsupervised multivariate model, trained in Spark and scored in
+Flink; use Mahalanobis distance as the default and offer Isolation Forest as an
+alternative.**
+
+The statistical detectors are all *univariate* — they judge one sensor stream at a
+time. But some of the most valuable early-warning signals live in the
+*relationships between* sensors: on a healthy machine vibration, temperature and
+pressure all move together with load. A fault that makes one sensor drift out of
+step — while each individual reading stays inside its normal range and the adaptive
+baseline absorbs the slow ramp — is invisible to every univariate detector. That is
+the gap the learned model fills.
+
+Why this earns its place (and closes the batch/stream loop): fitting a model wants
+a full columnar scan over history — a Spark batch job — and scoring wants
+per-window state on the live stream — a Flink job. The model file (JSON in HDFS) is
+the hand-off. This is the concrete realisation of the "hybrid workload" argument in
+§2: the nightly job trains, the streaming job serves.
+
+**Why Mahalanobis as the default, not Isolation Forest** — even though IForest is
+the more famous name:
+
+- The target anomaly is *conditional / contextual*: a point that is normal on every
+  axis individually but sits **off the correlation ridge**. Mahalanobis distance,
+  built on the covariance matrix, measures exactly this — distance from the joint
+  distribution accounting for how the sensors normally co-vary.
+- Isolation Forest excels at **global** outliers (extreme on several axes at once —
+  e.g. a fully-developed bearing fault) but is weak on the just-off-the-ridge case:
+  a point only slightly beyond the edge of one correlated axis does not isolate
+  quickly. Empirically, on the `load_decoupling` fault IForest flagged **0** windows
+  while Mahalanobis flagged **17/18** with a wide margin (see the git history / the
+  `test_ml.py` and `test_learned_integration.py` suites).
+- Mahalanobis also gives **free attribution**: the per-feature terms of the distance
+  quadratic form (`d_i · (Σ⁻¹d)_i`) point at the sensor that broke the pattern, so
+  the alert can name it. IForest needs a separate attribution method.
+
+IForest is kept in `pipeline/ml.py` behind the same interface for the workloads it
+*is* better at, selectable via `LearnedDetector.fit(..., model="iforest")`.
+
+Both are implemented from scratch (no scikit) so the whole `pipeline/` library still
+runs and unit-tests with only the standard library, and a trained model serialises
+to plain JSON that a different runtime can reload.
+
+**Honest limitations:** a single multivariate-Gaussian is unimodal — a machine with
+several distinct healthy operating modes would need a mixture (or per-mode models).
+The model is retrained nightly on recent history, so genuine long-term drift is
+re-learned as "normal", which is usually what you want but will mask a very slow
+degradation — the fixed envelopes (§6) are the backstop for that.
+
+## 8. What this project intentionally does *not* do
+
+- **No deep model / autoencoder.** The learned layer is a classical multivariate
+  model on purpose — explainable, needs no labelled failures (scarce in practice),
+  trains in seconds, and serialises to tiny JSON. An autoencoder would slot in
+  behind the same `LearnedDetector` interface; the nightly Spark job is where it
+  would train.
 - **No exactly-once sink to a work-order system.** The alert topic is the
   integration seam; wiring PagerDuty/a CMMS is deployment-specific.
 - **No multi-region / HA.** Single broker, single DataNode — this is a laptop-sized

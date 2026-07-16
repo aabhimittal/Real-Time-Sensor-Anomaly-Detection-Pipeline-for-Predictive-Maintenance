@@ -146,7 +146,9 @@ def main(argv=None) -> int:
     p.add_argument("--assets", type=int, default=3)
     p.add_argument("--duration", type=int, default=300, help="seconds")
     p.add_argument("--bootstrap", default=cfg.load().kafka_bootstrap)
-    p.add_argument("--inject", choices=["bearing_wear", "seal_leak", "imbalance"])
+    p.add_argument(
+        "--inject", choices=["bearing_wear", "seal_leak", "imbalance", "load_decoupling"]
+    )
     p.add_argument("--inject-asset", default="asset-000")
     p.add_argument("--inject-after", type=int, default=30, help="seconds")
     p.add_argument("--speed", type=float, default=1.0)

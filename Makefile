@@ -39,6 +39,10 @@ fmt: ## Auto-format with ruff
 demo-local: ## Run the full pipeline in-process (no Kafka/Flink/Spark needed)
 	python -m scripts.demo_local --assets $(ASSETS) --fault $(INJECT)
 
+.PHONY: demo-learned
+demo-learned: ## Train + score the multivariate model in-process; catches what univariate misses
+	python -m scripts.demo_learned --assets $(ASSETS)
+
 # --- full stack ------------------------------------------------------------
 .PHONY: up
 up: ## Start the Kafka/Flink/Spark/HDFS stack
@@ -74,6 +78,10 @@ flink-submit: ## Submit the streaming job to the Flink cluster
 .PHONY: spark-retrain
 spark-retrain: ## Run the nightly baseline retrain on Spark
 	docker compose exec spark spark-submit /opt/jobs/spark_jobs/nightly_retrain.py
+
+.PHONY: spark-train
+spark-train: ## Train the multivariate anomaly model on Spark (writes model JSON to HDFS)
+	docker compose exec spark spark-submit /opt/jobs/spark_jobs/train_model.py
 
 .PHONY: spark-audit
 spark-audit: ## Run the weekly data-quality audit on Spark

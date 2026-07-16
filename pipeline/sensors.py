@@ -37,6 +37,33 @@ FAULT_EFFECT = {
     "imbalance": {SensorType.VIBRATION: 2.4, SensorType.PRESSURE: 1.1},
 }
 
+# Shared "load" latent: a healthy machine's sensors do not vary independently -
+# they all rise and fall together as mechanical load changes. Each sensor has a
+# sensitivity to this common driver, which creates the *correlation structure* the
+# multivariate learned model (pipeline/ml.py) learns. The univariate detectors are
+# blind to it, which is exactly why the load_decoupling fault needs the ML layer.
+LOAD_SENSITIVITY = {
+    SensorType.VIBRATION: 1.6,
+    SensorType.TEMPERATURE: 0.6,
+    SensorType.PRESSURE: 1.0,
+}
+_LOAD_AMPLITUDE = 0.08  # ±8% swing in the common load driver
+_LOAD_PERIOD_MS = 45_000  # load cycles roughly every 45s
+
+# Additive fault offsets applied AFTER load scaling and NOT scaled by load, in the
+# sensor's native units. This models a sensor/component *decoupling* from the load:
+# vibration climbs to the top of its normal band while temperature and pressure
+# stay load-consistent. Every individual reading stays inside its operating
+# envelope and the adaptive baseline absorbs the slow ramp - so only a model of the
+# joint distribution can see that the sensors have fallen out of step.
+FAULT_ADDITIVE = {
+    "load_decoupling": {SensorType.VIBRATION: 0.9},  # mm/s, keeps vib < 4.5 envelope
+}
+
+
+def _known_fault(kind: str) -> bool:
+    return kind in FAULT_EFFECT or kind in FAULT_ADDITIVE
+
 
 @dataclass
 class FaultState:
@@ -64,12 +91,18 @@ class Asset:
     fault: FaultState | None = None
     _rng: random.Random = field(default_factory=random.Random)
 
+    def __post_init__(self) -> None:
+        # Per-asset load phase, derived deterministically from the id so it is
+        # stable without consuming the value RNG (keeps streams reproducible).
+        h = sum(ord(c) for c in self.asset_id)
+        self._load_phase = (h % 360) / 360.0 * 2 * math.pi
+
     def seed(self, s: int) -> Asset:
         self._rng = random.Random(s)
         return self
 
     def inject_fault(self, kind: str, start_ms: int, ramp_ms: int = 120_000) -> None:
-        if kind not in FAULT_EFFECT:
+        if not _known_fault(kind):
             raise ValueError(f"unknown fault kind: {kind}")
         self.fault = FaultState(kind=kind, start_ms=start_ms, ramp_ms=ramp_ms)
 
@@ -79,15 +112,28 @@ class Asset:
         phase = (t_ms % 86_400_000) / 86_400_000 * 2 * math.pi
         return 1.5 * math.sin(phase)
 
+    def _load(self, t_ms: int) -> float:
+        """The shared load driver at time ``t``: ~1.0, swinging by ±amplitude."""
+        phase = (t_ms % _LOAD_PERIOD_MS) / _LOAD_PERIOD_MS * 2 * math.pi + self._load_phase
+        return 1.0 + _LOAD_AMPLITUDE * math.sin(phase)
+
     def sample(self, sensor_type: SensorType, t_ms: int) -> SensorReading:
         profile = SENSOR_PROFILE[sensor_type]
         mean = profile["mean"]
 
-        # Fault perturbation (ramped).
+        # Common load driver: correlates the sensors on a healthy machine.
+        load = self._load(t_ms)
+        mean = mean * (1.0 + LOAD_SENSITIVITY[sensor_type] * (load - 1.0))
+
         if self.fault is not None:
             sev = self.fault.severity(t_ms)
-            factor = FAULT_EFFECT[self.fault.kind].get(sensor_type, 1.0)
+            # Multiplicative faults (bearing_wear, seal_leak, imbalance).
+            factor = FAULT_EFFECT.get(self.fault.kind, {}).get(sensor_type, 1.0)
             mean = mean * (1.0 + (factor - 1.0) * sev)
+            # Additive, load-independent faults (load_decoupling): the sensor
+            # leaves its normal relationship with the shared load driver.
+            offset = FAULT_ADDITIVE.get(self.fault.kind, {}).get(sensor_type, 0.0)
+            mean = mean + offset * sev
 
         if sensor_type is SensorType.TEMPERATURE:
             mean += self._thermal_cycle(t_ms)
