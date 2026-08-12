@@ -269,6 +269,6 @@ def test_all_guards_compose_without_losing_a_real_fault():
     assert proc.suppressed_count > 0, "shutdown noise should have been suppressed"
     assert alerts, "the genuine bearing fault must still page"
     assert any("vibration" in a.contributing_sensors for a in alerts)
-    assert any("bearing_wear" in (a.dedup_key or "") for a in alerts), (
-        "the correlated bearing-wear signature should surface once running again"
-    )
+    assert any(
+        "bearing_wear" in (a.dedup_key or "") for a in alerts
+    ), "the correlated bearing-wear signature should surface once running again"
