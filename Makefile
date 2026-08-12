@@ -43,6 +43,10 @@ demo-local: ## Run the full pipeline in-process (no Kafka/Flink/Spark needed)
 demo-learned: ## Train + score the multivariate model in-process; catches what univariate misses
 	python -m scripts.demo_learned --assets $(ASSETS)
 
+.PHONY: demo-industrial
+demo-industrial: ## Show the hardening layers: dirty data, shutdowns, dropout, RUL, site events
+	python -m scripts.demo_industrial
+
 # --- full stack ------------------------------------------------------------
 .PHONY: up
 up: ## Start the Kafka/Flink/Spark/HDFS stack

@@ -45,19 +45,36 @@ class RollingStats:
     sum of squares. For the window sizes we use (hundreds of points) this is more
     than accurate enough and stays O(1) amortised per update, which matters when
     a single vibration sensor emits 1000 points/second.
+
+    Two robustness properties matter for a job that runs for months:
+
+    * **Non-finite values are refused.** A single ``NaN``/``Inf`` folded into the
+      running sums is unrecoverable - evicting it from the deque does not undo the
+      contamination, so the baseline would stay poisoned for the life of the job
+      and that sensor would never alert again. :mod:`pipeline.integrity` rejects
+      these upstream; this is defence in depth, because a permanently-blinded
+      detector is a silent failure and silent failures are the dangerous kind.
+    * **Periodic exact resync.** Incremental add/subtract accumulates
+      floating-point drift over billions of updates. Every ``window`` updates we
+      recompute the sums exactly from the retained values, which is O(window)
+      amortised to O(1) per update and pins the error back to zero.
     """
 
     window: int
     _values: deque[float] = None  # type: ignore[assignment]
     _sum: float = 0.0
     _sumsq: float = 0.0
+    _since_resync: int = 0
 
     def __post_init__(self) -> None:
         if self.window < 2:
             raise ValueError("window must be >= 2 for a meaningful std-dev")
         self._values = deque(maxlen=self.window)
 
-    def update(self, x: float) -> None:
+    def update(self, x: float) -> bool:
+        """Fold a value into the window. Returns False if it was refused."""
+        if not math.isfinite(x):
+            return False
         if len(self._values) == self.window:
             evicted = self._values[0]  # about to be dropped by the maxlen deque
             self._sum -= evicted
@@ -65,6 +82,17 @@ class RollingStats:
         self._values.append(x)
         self._sum += x
         self._sumsq += x * x
+
+        self._since_resync += 1
+        if self._since_resync >= self.window:
+            self._resync()
+        return True
+
+    def _resync(self) -> None:
+        """Recompute the running sums exactly, clearing accumulated drift."""
+        self._sum = sum(self._values)
+        self._sumsq = sum(v * v for v in self._values)
+        self._since_resync = 0
 
     @property
     def count(self) -> int:
@@ -176,6 +204,12 @@ class EwmaDetector:
         return (reading.asset_id, reading.sensor_type)
 
     def observe(self, reading: SensorReading) -> Anomaly | None:
+        # A non-finite value would contaminate the EWMA state irreversibly (unlike
+        # a windowed baseline there is nothing to evict), permanently blinding this
+        # sensor. Refuse it here as well as in pipeline.integrity.
+        if not math.isfinite(reading.value):
+            return None
+
         key = self._key(reading)
         n = self._n.get(key, 0)
         if n == 0:

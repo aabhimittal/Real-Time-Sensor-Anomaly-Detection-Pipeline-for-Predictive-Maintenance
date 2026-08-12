@@ -161,7 +161,66 @@ The model is retrained nightly on recent history, so genuine long-term drift is
 re-learned as "normal", which is usually what you want but will mask a very slow
 degradation — the fixed envelopes (§6) are the backstop for that.
 
-## 8. What this project intentionally does *not* do
+## 8. Hardening against real telemetry: what actually broke
+
+Each guard below was added because the pipeline was *measured* failing on it, not
+because it seemed prudent. The reproductions live in
+`tests/test_industrial_edge_cases.py`.
+
+**Non-finite values are a permanent failure, not a transient one.** A `NaN` folded
+into a running sum cannot be undone by evicting it from the window, because the
+sum itself is contaminated. The consequence is not a bad reading — it is a sensor
+whose detector is blinded *for the life of the job*, silently. That asymmetry
+(cheap to prevent, impossible to recover from, invisible when it happens) is why
+non-finite values are rejected in three places: the guard, `RollingStats`, and the
+EWMA detector.
+
+**Gate before the detectors, not after the alert.** The first implementation
+suppressed finished alerts, which is the obvious design and is wrong: the alerting
+layer had already stamped its cool-down and persistence state, so a planned
+shutdown's worth of *discarded* alerts blinded the pipeline to a genuine bearing
+fault an hour later. Suppression must prevent the anomaly, not discard its output.
+
+**Uncertainty fails open.** When the operating regime cannot be established we
+alert anyway. The cost matrix is lopsided: an unnecessary page wastes a few
+minutes, a suppressed real fault wastes a machine.
+
+**Asymmetric confirmation.** Transitioning *into* a quiet state (suppressing) is
+confirmed far faster than transitioning back to RUNNING (resuming), and a collapse
+corroborated across two independent channels skips confirmation entirely. Every
+second spent "confirming" a shutdown is a second of paging about a machine that is
+visibly stopping. The corroboration requirement is what keeps this safe — a
+pressure collapse *without* a vibration collapse is a seal failure, not a stop, and
+is never suppressed.
+
+**The startup exclusion is sized by the thermal time constant, not the mechanical
+one.** Inrush vibration settles in seconds; a machine restarted from cold takes
+minutes to return to running temperature, and for that whole period its
+temperature legitimately sits below the learned baseline. A short exclusion covers
+the mechanical transient and then pages about a machine that is merely warming up.
+
+**Robust estimators need robust gates.** The prognostics slope uses Theil-Sen
+precisely because degradation series are spike-contaminated — then the first
+version gated it with an R² built from *squared* residuals, which handed the
+outliers back their veto: the trend was recovered correctly and then thrown away.
+The goodness measure has to tolerate the same contamination the estimator does.
+
+### Known limitations
+
+* Regime thresholds are per-fleet constants. A real deployment needs them per
+  asset class (a fan and a hydraulic press have nothing in common), ideally
+  learned from a commissioning run rather than configured.
+* Duplicate detection is bounded-memory and therefore approximate: it catches the
+  redelivery bursts that occur in practice, not an adversarial replay of very old
+  offsets.
+* Common-cause correlation groups by signature, so one physical event that
+  manifests as several distinct signatures still yields several site-level alerts
+  (better than one per asset, not yet one per incident).
+* Prognostics assumes a locally linear degradation path. Wear that accelerates
+  (crack propagation) will be under-predicted; the horizon check limits how far
+  that error can propagate, but a physics-informed model would be better.
+
+## 9. What this project intentionally does *not* do
 
 - **No deep model / autoencoder.** The learned layer is a classical multivariate
   model on purpose — explainable, needs no labelled failures (scarce in practice),

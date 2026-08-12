@@ -64,6 +64,16 @@ argument.
   still inside its operating envelope and the adaptive baseline has absorbed it.
   `scripts/demo_learned.py` shows a `load_decoupling` fault the univariate
   detectors miss entirely and the model catches as CRITICAL.
+- **It survives contact with real telemetry.** Industrial data arrives broken in
+  specific, recurring ways, and each one used to break something here — a single
+  `NaN` *permanently* poisoned a rolling baseline, Kafka redelivery silently
+  biased it, a sensor with a dead clock wrecked windowing, and a machine that was
+  simply **switched off** raised 929 anomalies and a CRITICAL "bearing wear" page.
+  Those are now guarded, gated, and regression-tested (`make demo-industrial`).
+- **It predicts, not just detects.** Robust trend extrapolation
+  (`pipeline/prognostics.py`) turns "vibration is elevated" into "reaches its
+  limit in ~2.8 days" — a date a planner can schedule against, which is the
+  actual deliverable of *predictive* maintenance.
 
 ## Quick start
 
@@ -104,6 +114,25 @@ Multivariate learned model:                       1 alerts
 The learned model caught a fault the per-sensor detectors could not.
 ```
 
+Then see the **industrial hardening** — five scenarios that break a naive
+pipeline, and what each guard changes:
+
+```bash
+make demo-industrial   # or: python -m scripts.demo_industrial
+```
+
+```
+2. PLANNED SHUTDOWN  - a machine that is simply switched off
+   without regime awareness : 6 alerts
+        [CRITICAL] Sustained anomaly on pressure: value 1.05 breached the operati...
+   with regime awareness    : 0 alerts
+   utilisation              : {'off': 0.43, 'running': 0.554286, 'idle': 0.015714}
+
+4. SLOW DEGRADATION  - predicting *when*, not just detecting *that*
+   projection : breach in 2.8 days (range 2.7-3.0)
+        [CRITICAL] Schedule maintenance within 2 day(s), before the limit is reached
+```
+
 ### 2. Run the full stack
 
 ```bash
@@ -132,10 +161,15 @@ detectors alone if none exists yet), so the learned layer is strictly additive.
 ```
 pipeline/               # Framework-agnostic core (pure stdlib, fully unit-tested)
   schemas.py            #   wire contracts: SensorReading, Anomaly, MaintenanceAlert
-  sensors.py            #   simulator w/ fault injection + shared load correlation
+  sensors.py            #   simulator: faults, load correlation, operating states
   detection.py          #   z-score, EWMA, fixed-envelope, and CEP correlation
   features.py           #   windowed multivariate feature extraction (batch + stream)
   ml.py                 #   learned models: Mahalanobis + Isolation Forest, from scratch
+  integrity.py          #   guard: NaN/Inf, duplicates, clock skew, late data
+  regime.py             #   operating-state detection (off/idle/startup/running) + gating
+  liveness.py           #   dropout detection - the alerts that *absence* of data raises
+  prognostics.py        #   robust trend extrapolation -> time-to-limit (RUL)
+  fleet.py              #   common-cause correlation / alert-storm suppression
   alerting.py           #   anomaly -> alert policy (persistence, correlation, dedup)
   config.py             #   env-driven runtime config (single source of truth)
 data_generator/         # Kafka producer that drives the simulator in wall-clock time
@@ -143,8 +177,8 @@ flink_jobs/             # PyFlink streaming job (+ in-process reference runner)
 spark_jobs/             # PySpark batch: retrain, train_model, backfill, data-quality
 config/kafka/           # topic declarations w/ retention + compaction policy
 infra/hadoop/           # HDFS/YARN configuration for the compose stack
-scripts/                # topic creation, HDFS init, local demos (rules + learned)
-tests/                  # 56 tests, ~95% coverage, no infra required
+scripts/                # topic creation, HDFS init, demos (rules / learned / industrial)
+tests/                  # 145 tests, ~96% coverage, no infra required
 docs/                   # architecture, design decisions, runbook
 ```
 

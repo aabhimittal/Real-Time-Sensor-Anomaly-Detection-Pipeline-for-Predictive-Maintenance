@@ -95,6 +95,42 @@ correlate with temperature flagged seconds later.
    `cooldown_ms` are collapsed.
 4. **Decay** → streams that recover have their persistence counter reset.
 
+## Industrial hardening layers
+
+Between the Kafka source and the detectors sit guards that exist because the
+un-guarded pipeline demonstrably broke on real-world input. The order is
+deliberate — each stage protects the state of the one after it.
+
+```
+reading ─► integrity ─► liveness ─► regime ─► [gate] ─► detectors ─► alerting
+           (reject)     (heartbeat) (state)              (score)      (policy)
+                                        │                               │
+                                        └──► transitions ──► utilisation │
+                                                                         ▼
+              window ─► trending ─► prognostics ─► "breach in ~N days"  fleet
+                                                                     correlation
+```
+
+| Layer | Module | Failure it prevents |
+|-------|--------|---------------------|
+| **Integrity** | `integrity.py` | A single `NaN` folded into a rolling sum can never be evicted — the baseline stays `NaN` forever and that sensor **never alerts again**. Also: Kafka at-least-once redelivery biasing baselines, a dead-RTC sensor stamping readings a year ahead and wrecking windowing, and late data being silently merged into the wrong window. Every rejection is counted, because silent data loss is worse than none. |
+| **Regime** | `regime.py` | A machine that is simply **switched off** reads near-zero everywhere, which is a huge deviation from its running baseline — the un-gated pipeline raised 929 anomalies and a CRITICAL "bearing wear" page on a planned shutdown. Alert fatigue from exactly this is why condition-monitoring deployments get muted. |
+| **Liveness** | `liveness.py` | A dead sensor sends *nothing*, and a reading-driven pipeline answers nothing with nothing — forever, while the dashboard stays green. Only a time-driven check can raise this. |
+| **Prognostics** | `prognostics.py` | Detection alone is not *predictive*. Robust (Theil-Sen) trend extrapolation converts an elevated reading into a date to schedule against. |
+| **Fleet** | `fleet.py` | A site-wide cause (supply sag, ambient spike) makes every machine deviate at once, producing N pages naming N machines and hiding the one fact that matters. |
+
+Two behaviours are worth calling out because they are easy to get subtly wrong:
+
+* **Gating happens *before* the detectors, not after the alert.** Suppressing a
+  finished alert looks equivalent but is not: by then the alerting layer has
+  stamped its de-duplication cool-down and advanced its persistence counters, so a
+  shutdown's worth of discarded alerts silently blinds the pipeline to the *next*
+  real fault sharing that dedup key. Gating early also freezes the baselines, so a
+  stopped machine's near-zero readings never corrupt them.
+* **Uncertainty fails open.** `UNKNOWN` regime is alertable. Suppressing on
+  uncertainty converts "we don't know" into silence, which is how a real fault
+  goes unreported; the opposite error costs a wasted glance at a dashboard.
+
 ## Learned multivariate model (train in Spark, score in Flink)
 
 The univariate detectors above judge one sensor at a time. The learned layer adds a

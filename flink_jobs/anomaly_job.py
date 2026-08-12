@@ -33,8 +33,12 @@ from pipeline import config as cfg
 from pipeline.alerting import AlertGenerator, AlertPolicy
 from pipeline.detection import EwmaDetector, ThresholdDetector, ZScoreDetector
 from pipeline.features import FeatureWindower
+from pipeline.integrity import IntegrityGuard
+from pipeline.liveness import LivenessTracker
 from pipeline.ml import LearnedDetector
-from pipeline.schemas import Anomaly, MaintenanceAlert, SensorReading
+from pipeline.prognostics import DegradationTracker, alert_from_estimate
+from pipeline.regime import RegimeTracker, RegimeTransition, means_from_feature_vector
+from pipeline.schemas import Anomaly, MaintenanceAlert, SensorReading, SensorType
 
 log = logging.getLogger("flink.anomaly_job")
 
@@ -55,34 +59,94 @@ class AnomalyProcessor:
         self,
         conf: cfg.Config | None = None,
         learned: LearnedDetector | None = None,
+        gate_by_regime: bool = True,
     ) -> None:
         self.conf = conf or cfg.load()
+        window_ms = self.conf.window_seconds * 1000
+
+        # Guard rail: nothing reaches a detector until it has been validated.
+        self.integrity = IntegrityGuard()
+
         self.zscore = ZScoreDetector(
             window=self.conf.zscore_window, threshold=self.conf.zscore_threshold
         )
         self.ewma = EwmaDetector(alpha=self.conf.ewma_alpha, threshold=self.conf.zscore_threshold)
         self.threshold = ThresholdDetector()
-        self.alerts = AlertGenerator(
-            AlertPolicy(correlation_window_ms=self.conf.window_seconds * 1000)
-        )
+        self.alerts = AlertGenerator(AlertPolicy(correlation_window_ms=window_ms))
+
+        # Operating-state awareness. Without this, a planned shutdown looks like a
+        # catastrophic multi-sensor fault on every asset that is switched off.
+        self.gate_by_regime = gate_by_regime
+        self.regime = RegimeTracker()
+        self.transitions: list[RegimeTransition] = []
+        self.suppressed_count = 0
+
+        # Absence-of-data detection and long-horizon trending.
+        self.liveness = LivenessTracker()
+        self.degradation = DegradationTracker()
+
         # Optional multivariate model (trained by the Spark job, loaded here). When
         # present, readings are also fed to a feature windower and each closed
         # window is scored for correlation-breaking anomalies the per-sensor
         # detectors cannot see.
         self.learned = learned
-        self.windower = (
-            FeatureWindower(window_ms=self.conf.window_seconds * 1000) if learned else None
-        )
+        # The windower now also feeds regime classification and trending, so it is
+        # needed whether or not a learned model is loaded.
+        self.windower = FeatureWindower(window_ms=window_ms)
 
     def on_reading(self, reading: SensorReading) -> tuple[list[Anomaly], list[MaintenanceAlert]]:
         """Process one reading; return any anomalies and alerts it produced.
 
-        We combine an adaptive detector (z-score) with a fixed-envelope detector
-        (threshold). The z-score catches sudden transients; the envelope catches a
-        machine that has settled into a degraded steady state the baseline would
-        otherwise learn to ignore. Duplicate anomalies (both detectors firing on
-        the same reading) are de-duplicated before alerting.
+        The order of stages is deliberate:
+
+        1. **Integrity guard** - a NaN, a duplicate redelivery or a clock-skewed
+           timestamp must never reach stateful code, because the damage they do to
+           a baseline is permanent rather than transient.
+        2. **Liveness heartbeat** - record that this stream is alive.
+        3. **Detectors** - adaptive (z-score/EWMA) plus fixed-envelope, combined
+           because each covers the other's blind spot.
+        4. **Regime gating** - drop condition alerts for assets that are not
+           actually running, since "abnormal for a running machine" is meaningless
+           when the machine is off.
         """
+        ok, _reason = self.integrity.check(reading)
+        if not ok:
+            return [], []
+
+        self.liveness.observe(reading)
+
+        # Track operating state on every reading rather than once per window:
+        # waiting for a window to close costs two windows of latency, all of it
+        # spent paging about a machine that is visibly winding down.
+        transition = self.regime.observe_reading(reading)
+        if transition is not None:
+            self.transitions.append(transition)
+
+        alertable = not self.gate_by_regime or self.regime.should_alert(
+            reading.asset_id, reading.event_time_ms
+        )
+
+        # Windows keep accumulating regardless of state - trending and reporting
+        # still want the data - but scoring and alerting are gated.
+        alerts: list[MaintenanceAlert] = []
+        for fv in self.windower.add(reading):
+            alerts.extend(self._on_window(fv, alertable))
+
+        if not alertable:
+            # Gate *before* the detectors, not after the alert is built. Suppressing
+            # a finished alert looks equivalent but is not: by then the alerting
+            # layer has already stamped its de-duplication cool-down and advanced
+            # its persistence counters, so a shutdown's worth of discarded alerts
+            # silently blinds the pipeline to the *next* real fault sharing that
+            # dedup key. Not producing the anomaly in the first place leaves that
+            # state clean.
+            #
+            # Freezing the detectors here also protects the baselines: folding a
+            # stopped machine's near-zero readings into the rolling statistics
+            # would corrupt them, and everything would look anomalous on restart.
+            self.suppressed_count += 1
+            return [], alerts
+
         found: list[Anomaly] = []
         for det in (self.zscore, self.threshold, self.ewma):
             a = det.observe(reading)
@@ -92,30 +156,61 @@ class AnomalyProcessor:
         # Collapse to the strongest anomaly per detector-agnostic reading so the
         # correlation window is not double-counted.
         deduped = _dedupe_strongest(found)
-        alerts = self.alerts.process(deduped) if deduped else []
-
-        # Multivariate path: accumulate the reading into its feature window; when a
-        # window closes, score it and route any alert through the shared policy.
-        if self.windower is not None:
-            for fv in self.windower.add(reading):
-                alerts.extend(self._score_window(fv))
+        if deduped:
+            alerts.extend(self.alerts.process(deduped))
 
         return deduped, alerts
 
-    def _score_window(self, fv) -> list[MaintenanceAlert]:
+    # -- windowed work ----------------------------------------------------
+    def _on_window(self, fv, alertable: bool = True) -> list[MaintenanceAlert]:
+        """Handle one closed feature window: trending and learned scoring.
+
+        Regime is tracked per-reading in :meth:`on_reading`; the window feeds
+        long-horizon trending and the multivariate model.
+        """
+        means = means_from_feature_vector(fv)
+
+        # Trending only makes sense on data from a running machine: feeding it a
+        # shutdown's near-zero values would fabricate a steep downward trend and
+        # report the machine as improving.
+        if alertable:
+            for st in SensorType:
+                value = means.get(st.value)
+                if value is not None:
+                    self.degradation.observe(fv.asset_id, st, fv.event_time_ms, value, fv.site)
+
+        # Scoring is gated for the same reason the detectors are: an alert built
+        # here would consume the shared de-duplication cool-down even if it were
+        # discarded afterwards.
+        if self.learned is None or not alertable:
+            return []
         alert = self.learned.evaluate(fv)
         if alert is None:
             return []
         gated = self.alerts.apply_policy(alert)
         return [gated] if gated is not None else []
 
+    # -- time-driven and end-of-stream ------------------------------------
+    def on_timer(self, now_ms: int) -> list[MaintenanceAlert]:
+        """Time-driven checks (a Flink timer in production, a scan in batch).
+
+        This is where alerts that no reading can trigger come from - dropout being
+        the important one, since a dead sensor by definition sends nothing.
+        """
+        return self.liveness.alerts(now_ms, regime_of=lambda a: self.regime.regime_of(a, now_ms))
+
+    def prognostics(self) -> list[MaintenanceAlert]:
+        """Projected time-to-limit alerts from accumulated window history."""
+        return [alert_from_estimate(e) for e in self.degradation.estimates()]
+
     def flush(self) -> list[MaintenanceAlert]:
         """Finalize any in-flight feature windows at end-of-stream (batch use)."""
-        if self.windower is None:
-            return []
         out: list[MaintenanceAlert] = []
         for fv in self.windower.flush():
-            out.extend(self._score_window(fv))
+            alertable = not self.gate_by_regime or self.regime.should_alert(
+                fv.asset_id, fv.event_time_ms
+            )
+            out.extend(self._on_window(fv, alertable))
         return out
 
 
@@ -136,15 +231,22 @@ def _dedupe_strongest(anomalies: Iterable[Anomaly]) -> list[Anomaly]:
 def run_local(
     readings: Iterable[SensorReading],
     learned: LearnedDetector | None = None,
-) -> tuple[list[Anomaly], list[MaintenanceAlert]]:
+    gate_by_regime: bool = True,
+    return_processor: bool = False,
+):
     """Run the processing logic over an iterable of readings in one process.
 
     This is what ``make demo-local`` and the tests use. Readings should be
     supplied in (roughly) event-time order, exactly as watermarking would present
     them to the windowed operator. Pass ``learned`` to also run the multivariate
     model; the final in-flight feature window is flushed at the end.
+
+    Set ``gate_by_regime=False`` to see the un-gated behaviour (useful for
+    demonstrating what regime awareness is actually saving you from), and
+    ``return_processor=True`` to inspect integrity counters, regime transitions
+    and degradation trends after the run.
     """
-    proc = AnomalyProcessor(learned=learned)
+    proc = AnomalyProcessor(learned=learned, gate_by_regime=gate_by_regime)
     all_anoms: list[Anomaly] = []
     all_alerts: list[MaintenanceAlert] = []
     for r in readings:
@@ -152,6 +254,8 @@ def run_local(
         all_anoms.extend(anoms)
         all_alerts.extend(alerts)
     all_alerts.extend(proc.flush())
+    if return_processor:
+        return all_anoms, all_alerts, proc
     return all_anoms, all_alerts
 
 
