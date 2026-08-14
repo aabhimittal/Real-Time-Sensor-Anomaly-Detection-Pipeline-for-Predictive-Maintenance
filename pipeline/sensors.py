@@ -65,6 +65,39 @@ def _known_fault(kind: str) -> bool:
     return kind in FAULT_EFFECT or kind in FAULT_ADDITIVE
 
 
+# How each sensor behaves when the machine is not under load. These are the
+# signatures the regime classifier keys off, and the reason an un-gated pipeline
+# screams at a machine that is simply switched off.
+#
+# ``scale`` multiplies the loaded operating point; ``target`` (where given) is an
+# absolute value the sensor decays toward regardless of the loaded point -
+# temperature falls to ambient, it does not scale.
+#
+# ``noise_scale`` matters as much as the mean: measurement noise on a vibration or
+# pressure channel is largely *proportional* to the process, so a stopped machine
+# reads near-zero and quiet, not near-zero and wildly scattered. Keeping the
+# running noise amplitude at a near-zero mean would be unphysical - it would put a
+# stopped machine's readings across half the idle band and make the state
+# classifier chatter between OFF and IDLE. Thermocouple noise, by contrast, is
+# instrument-dominated and does not shrink, so temperature keeps its noise.
+STATE_PROFILE = {
+    "off": {
+        SensorType.VIBRATION: {"scale": 0.01, "noise_scale": 0.05},  # shaft still
+        SensorType.PRESSURE: {"scale": 0.005, "noise_scale": 0.05},  # depressurised
+        SensorType.TEMPERATURE: {"target": 20.0},  # decays to ambient
+    },
+    "idle": {
+        SensorType.VIBRATION: {"scale": 0.32, "noise_scale": 0.25},  # turning, unloaded
+        SensorType.PRESSURE: {"scale": 0.25, "noise_scale": 0.25},
+        SensorType.TEMPERATURE: {"target": 40.0},
+    },
+}
+
+# Thermal inertia: a machine that stops is still hot for minutes. This lag is
+# exactly why the regime classifier must not use temperature to decide state.
+_THERMAL_TAU_MS = 240_000.0
+
+
 @dataclass
 class FaultState:
     """A fault ramping in on one asset over time."""
@@ -83,6 +116,18 @@ class FaultState:
 
 
 @dataclass
+class StateInterval:
+    """A span during which the asset is in a non-running state."""
+
+    state: str  # "off" | "idle"
+    start_ms: int
+    end_ms: int
+
+    def contains(self, t_ms: int) -> bool:
+        return self.start_ms <= t_ms < self.end_ms
+
+
+@dataclass
 class Asset:
     """One piece of equipment carrying all three sensor types."""
 
@@ -90,6 +135,7 @@ class Asset:
     site: str = "site-a"
     fault: FaultState | None = None
     _rng: random.Random = field(default_factory=random.Random)
+    states: list[StateInterval] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # Per-asset load phase, derived deterministically from the id so it is
@@ -105,6 +151,37 @@ class Asset:
         if not _known_fault(kind):
             raise ValueError(f"unknown fault kind: {kind}")
         self.fault = FaultState(kind=kind, start_ms=start_ms, ramp_ms=ramp_ms)
+
+    def schedule_state(self, state: str, start_ms: int, end_ms: int) -> Asset:
+        """Schedule a planned shutdown or idle period.
+
+        This is what makes the regime-gating testable: an asset that is *supposed*
+        to be off must not generate maintenance alerts.
+        """
+        if state not in STATE_PROFILE:
+            raise ValueError(f"unknown state: {state} (expected one of {list(STATE_PROFILE)})")
+        self.states.append(StateInterval(state=state, start_ms=start_ms, end_ms=end_ms))
+        return self
+
+    def state_at(self, t_ms: int) -> str:
+        """The scheduled operating state at ``t``: 'running', 'idle' or 'off'."""
+        for interval in self.states:
+            if interval.contains(t_ms):
+                return interval.state
+        return "running"
+
+    def _state_since(self, t_ms: int) -> tuple[str, int]:
+        """Current state and how long the asset has been in it (ms)."""
+        for interval in self.states:
+            if interval.contains(t_ms):
+                return interval.state, t_ms - interval.start_ms
+        # Running: time since the most recent non-running interval ended. With no
+        # prior stop the machine is assumed already thermally settled, so we report
+        # a large dwell rather than simulating a cold start nobody asked for.
+        last_end = max((i.end_ms for i in self.states if i.end_ms <= t_ms), default=None)
+        if last_end is None:
+            return "running", 10 * int(_THERMAL_TAU_MS)
+        return "running", t_ms - last_end
 
     def _thermal_cycle(self, t_ms: int) -> float:
         """A slow ±1.5°C daily cycle so the baseline is not perfectly flat -
@@ -138,7 +215,34 @@ class Asset:
         if sensor_type is SensorType.TEMPERATURE:
             mean += self._thermal_cycle(t_ms)
 
-        value = self._rng.gauss(mean, profile["noise"])
+        # Operating state (off / idle) overrides everything above: a machine that
+        # is not running is not exhibiting a fault signature, it is just stopped.
+        state, dwell_ms = self._state_since(t_ms)
+        noise = profile["noise"]
+        if state != "running":
+            spec = STATE_PROFILE[state].get(sensor_type, {})
+            noise = noise * spec.get("noise_scale", 1.0)
+            if "scale" in spec:
+                mean = mean * spec["scale"]
+            if "target" in spec:
+                # Exponential decay toward the target: thermal mass means a
+                # just-stopped machine is still hot, so state cannot be inferred
+                # from temperature.
+                decay = 1.0 - math.exp(-dwell_ms / _THERMAL_TAU_MS)
+                mean = mean + (spec["target"] - mean) * decay
+        elif self.states and sensor_type is SensorType.TEMPERATURE:
+            # Warming back up after a stop, with the same time constant.
+            warm = 1.0 - math.exp(-dwell_ms / _THERMAL_TAU_MS)
+            mean = 20.0 + (mean - 20.0) * warm
+
+        value = self._rng.gauss(mean, noise)
+        # Physical floor: vibration amplitude and absolute pressure cannot be
+        # negative. Without this, Gaussian noise around a near-zero mean (a stopped
+        # machine) emits impossible negative readings that a real transducer never
+        # produces - and that the integrity guard would then rightly reject.
+        if sensor_type in (SensorType.VIBRATION, SensorType.PRESSURE):
+            value = max(0.0, value)
+
         return SensorReading(
             asset_id=self.asset_id,
             sensor_type=sensor_type,

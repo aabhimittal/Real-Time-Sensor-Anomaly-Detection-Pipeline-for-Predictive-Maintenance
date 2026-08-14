@@ -27,13 +27,20 @@ test: ## Run the unit + integration test suite
 cov: ## Run tests with coverage
 	python -m pytest tests/ --cov=pipeline --cov=flink_jobs --cov=spark_jobs --cov-report=term-missing
 
+# Invoke ruff via `python -m` so it resolves to the version pinned in
+# requirements-dev.txt rather than whatever `ruff` happens to be first on PATH. A
+# newer ruff on PATH formats some constructs differently, which passes locally and
+# then fails the pinned check in CI.
+RUFF := python -m ruff
+
 .PHONY: lint
-lint: ## Lint with ruff
-	ruff check .
+lint: ## Lint with ruff (pinned version)
+	$(RUFF) check .
+	$(RUFF) format --check .
 
 .PHONY: fmt
-fmt: ## Auto-format with ruff
-	ruff format .
+fmt: ## Auto-format with ruff (pinned version)
+	$(RUFF) format .
 
 .PHONY: demo-local
 demo-local: ## Run the full pipeline in-process (no Kafka/Flink/Spark needed)
@@ -42,6 +49,10 @@ demo-local: ## Run the full pipeline in-process (no Kafka/Flink/Spark needed)
 .PHONY: demo-learned
 demo-learned: ## Train + score the multivariate model in-process; catches what univariate misses
 	python -m scripts.demo_learned --assets $(ASSETS)
+
+.PHONY: demo-industrial
+demo-industrial: ## Show the hardening layers: dirty data, shutdowns, dropout, RUL, site events
+	python -m scripts.demo_industrial
 
 # --- full stack ------------------------------------------------------------
 .PHONY: up

@@ -88,6 +88,11 @@ Edit `AlertPolicy` (`pipeline/alerting.py`):
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
 | No alerts despite injected fault | Fault still ramping; baseline not warmed up | Wait past `inject-after` + ramp; ensure `ZSCORE_WINDOW` readings have flowed. |
+| No alerts, asset looks healthy | Regime gating — asset classified OFF/IDLE/STARTUP | Check `RegimeTracker.suppression_reason(asset_id)`; it always explains the silence. Verify the vibration/pressure thresholds match this asset class. |
+| Alerts silent for minutes after a restart | Startup warm-up exclusion (`startup_settle_ms`, default 3 min) | Expected. Shorten only if the asset has little thermal mass. |
+| High `reject_rate` in integrity stats | Bad sensor, dead RTC, or a producer replaying | Inspect the per-reason counts: `non_finite` = failing transducer; `future_skew`/`stale_skew` = clock; `duplicate` = producer retries; `too_late` = raise `WATERMARK_SECONDS`. |
+| Dropout alerts for an asset that's off | Regime not wired into the liveness check | Pass `regime_of=` to `LivenessTracker.alerts()`; planned downtime must not page. |
+| No prognostics output | Trend too weak, too short, or beyond horizon | By design — it refuses rather than fabricate a date. Check `min_points`, `min_trend_quality`, `horizon_ms`. |
 | Flood of INFO alerts | Threshold too low or persistence too short | Raise `ZSCORE_THRESHOLD` / `persist_count`. |
 | Kafka `LEADER_NOT_AVAILABLE` | Topics not created | `make topics`. |
 | Flink checkpoint failures | HDFS not reachable | Check NameNode UI; `make init-hdfs`. |
